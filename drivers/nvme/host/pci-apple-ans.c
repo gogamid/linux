@@ -83,7 +83,7 @@ static const struct apple_ans_host apple_ans_host_s8003 = {
 	.sleep_stop = true,
 };
 
-/* S8001 uses the same S3E L1SS control (0x40440000); keep read-only during bring-up. */
+/* S8001 uses the same S3E L1SS control (0x40440000). */
 static const struct apple_ans_host apple_ans_host_s8001 = {
 	.l1ss_ctl1 = APPLE_ANS_L1SS_CTL1_S8003,
 	.enable_settle_ms = 100,
@@ -91,6 +91,8 @@ static const struct apple_ans_host apple_ans_host_s8001 = {
 	.late_bus_master = true,
 	.sleep_stop = true,
 	.read_only = true,
+	/* Scratch-partition qualification: allow only primary namespace Write and Flush. */
+	.primary_ns_writes = true,
 };
 
 static const struct apple_ans_host apple_ans_host_t8010 = {
