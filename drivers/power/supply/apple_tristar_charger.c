@@ -230,6 +230,16 @@ static const struct tristar_pmic tristar_d2355 = {
 #define TRISTAR_EVENT_DEBOUNCE_MS	50
 /* More source events than this per second means something is stuck. */
 #define TRISTAR_IRQ_STORM		200
+/*
+ * Lightning VBUS telemetry bounds (mV) for low-voltage (5 V) charging:
+ * overvoltage (> 5.5 V, e.g. high-voltage PD) and severe brownout (< 4.35 V)
+ * fault to the fallback; normal cable/adapter droop below 4.5 V caps the
+ * input current by backing off a step instead of terminating charging.
+ */
+#define TRISTAR_VBUS_MAX_MV		5500
+#define TRISTAR_VBUS_DROOP_MV		4500
+#define TRISTAR_VBUS_FAULT_MV		4350
+#define TRISTAR_VBUS_READ_RETRIES	3
 
 enum tristar_phase {
 	TRISTAR_EMPTY,
@@ -272,7 +282,10 @@ struct tristar_charger {
 	u32 adc_base;
 	unsigned int max_ma;
 	struct iio_channel *vbus;
-	bool vbus_fault;
+	unsigned int sag_limit_ma;	/* input cap found by sag, 0 for none */
+	unsigned int vbus_read_errors;
+	bool sag_seen;			/* one sag sample, awaiting a second */
+	bool input_fault;
 
 	/* Serializes policy state and PMIC/Tristar sequences. */
 	struct mutex lock;
@@ -361,6 +374,7 @@ static int tristar_d2365_read_status(struct tristar_charger *chg,
 }
 
 static const struct tristar_chip_info tristar_d2365_chip = {
+	.input_sag = tristar_vbus_sag,
 	.adc_error_mask = 0x80,
 	.read_limit = tristar_d2365_read_limit,
 	.write_limit = tristar_d2365_write_limit,
@@ -907,14 +921,16 @@ static void tristar_set_usb(struct tristar_charger *chg, bool on)
 	}
 }
 
-/* The highest grant the source allows, up to the board maximum. */
+/* The highest grant the source allows, up to the board and VBUS maximums. */
 static unsigned int tristar_target_code(struct tristar_charger *chg)
 {
 	unsigned int ma = max(chg->source_ma, tristar_usb_ma(chg));
+	unsigned int cap = chg->sag_limit_ma ?
+			   min(chg->max_ma, chg->sag_limit_ma) : chg->max_ma;
 
 	if (ma <= tristar_code_ma(chg, chg->chip->fallback_code))
 		return chg->chip->fallback_code;
-	return tristar_ma_code(chg, min(ma, chg->max_ma));
+	return tristar_ma_code(chg, min(ma, cap));
 }
 
 /* Follow a changed allowance once the source is identified. Caller holds lock. */
@@ -947,7 +963,10 @@ static void tristar_new_attachment(struct tristar_charger *chg, u64 now)
 	/* Before anything else: a host must not start a session yet. */
 	tristar_set_usb(chg, false);
 	chg->present = true;
-	chg->vbus_fault = false;
+	chg->sag_limit_ma = 0;
+	chg->vbus_read_errors = 0;
+	chg->sag_seen = false;
+	chg->input_fault = false;
 	chg->phase = TRISTAR_SETTLING;
 	chg->attach_ns = now;
 	chg->hold_ns = now;
@@ -1200,9 +1219,12 @@ static bool tristar_check_sag(struct tristar_charger *chg)
 static void tristar_ramp_step(struct tristar_charger *chg, u64 now)
 {
 	struct tristar_pack pack;
-	unsigned int next, from_ma = tristar_code_ma(chg, chg->code);
+	unsigned int next, from_ma;
 	u64 wait;
 
+	if (tristar_check_sag(chg))
+		return;
+	from_ma = tristar_code_ma(chg, chg->code);
 	if (tristar_debouncing(chg, now) ||
 	    (chg->step_ns && now - chg->step_ns < chg->step_wait_ns))
 		return;
@@ -1303,6 +1325,8 @@ static void tristar_guard(struct tristar_charger *chg, u64 now)
 {
 	struct tristar_pack pack;
 
+	if (tristar_check_sag(chg))
+		return;
 	if (now - chg->guard_ns < NSEC_PER_SEC)
 		return;
 	chg->guard_ns = now;
@@ -1456,20 +1480,7 @@ static void tristar_poll(struct work_struct *work)
 		tristar_new_attachment(chg, now);
 		goto again;
 	}
-	if (IS_REACHABLE(CONFIG_IIO) && chg->vbus && !chg->vbus_fault &&
-	    (chg->phase == TRISTAR_RAMPING || chg->phase == TRISTAR_CHARGING) &&
-	    tristar_code_ma(chg, chg->target_code) > 1000) {
-		int mv, ret;
-
-		ret = iio_read_channel_processed(chg->vbus, &mv);
-		if (ret || mv < 4750 || mv > 5500) {
-			chg->vbus_fault = true;
-			chg->phase = TRISTAR_FAULT;
-			dev_warn(chg->dev, "VBUS guard tripped (sample %d mV, error %d)\n",
-				 ret ? 0 : mv, ret);
-		}
-	}
-	if (chg->vbus_fault)
+	if (chg->input_fault)
 		tristar_withdraw(chg, chg->chip->fallback_code);
 	if (chg->phase == TRISTAR_FAULT) {
 		/* USB data must not depend on charging working. */
