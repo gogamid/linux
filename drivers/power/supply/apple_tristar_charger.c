@@ -69,8 +69,28 @@
 struct tristar_charger;
 struct tristar_pack;
 
+/* How the source holds up under the present grant, as a chip can tell. */
+enum tristar_sag {
+	TRISTAR_SAG_NONE,	/* the input holds */
+	TRISTAR_SAG_UNSURE,	/* no usable sample this time: hold the step */
+	TRISTAR_SAG_DROOP,	/* the source sags: back off a step */
+	TRISTAR_SAG_FAULT,	/* outside the safe range: fall back */
+};
+
+static enum tristar_sag tristar_vbus_sag(struct tristar_charger *chg,
+					 unsigned int *at_ma);
+
 /* Keep shared charging policy independent of the PMIC input-limit registers. */
 struct tristar_chip_info {
+	/*
+	 * Optional: tell input sag while a grant is above the fallback or
+	 * aims above 1 A. A board with a VBUS ADC reads it; one without
+	 * could report the PMIC's input-collapse state instead. @at_ma starts
+	 * as the current grant and may be overridden when the chip caught the
+	 * collapse before withdrawal.
+	 */
+	enum tristar_sag (*input_sag)(struct tristar_charger *chg,
+				      unsigned int *at_ma);
 	int (*prepare)(struct tristar_charger *chg);
 	bool (*pack_allows)(struct tristar_charger *chg, const struct tristar_pack *pack);
 	unsigned int status_size, control_size;
@@ -1083,6 +1103,100 @@ static bool tristar_debouncing(struct tristar_charger *chg, u64 now)
 	       (s64)(now - line_ns) < (s64)TRISTAR_EVENT_DEBOUNCE_MS * NSEC_PER_MSEC;
 }
 
+/*
+ * VBUS at the connector, after the cable's and adapter's IR drop, for boards
+ * whose PMIC samples it. A failed read holds the step a few times before it
+ * counts as a fault.
+ */
+static enum tristar_sag tristar_vbus_sag(struct tristar_charger *chg,
+					 unsigned int *at_ma)
+{
+	int mv, ret;
+
+	if (!IS_REACHABLE(CONFIG_IIO) || !chg->vbus)
+		return TRISTAR_SAG_NONE;
+	ret = iio_read_channel_processed(chg->vbus, &mv);
+	if (ret) {
+		if (++chg->vbus_read_errors >= TRISTAR_VBUS_READ_RETRIES) {
+			dev_warn(chg->dev, "VBUS unreadable (error %d after %u attempts)\n",
+				 ret, chg->vbus_read_errors);
+			return TRISTAR_SAG_FAULT;
+		}
+		dev_dbg(chg->dev, "VBUS read error %d (%u/%u), holding step\n",
+			ret, chg->vbus_read_errors, TRISTAR_VBUS_READ_RETRIES);
+		return TRISTAR_SAG_UNSURE;
+	}
+	chg->vbus_read_errors = 0;
+	if (chg->phase == TRISTAR_RAMPING)
+		dev_dbg(chg->dev, "VBUS %d mV at %u mA (target %u mA)\n", mv,
+			tristar_code_ma(chg, chg->code),
+			tristar_code_ma(chg, chg->target_code));
+	if (mv < TRISTAR_VBUS_FAULT_MV || mv > TRISTAR_VBUS_MAX_MV) {
+		dev_warn(chg->dev, "VBUS %d mV outside the safe range\n", mv);
+		return TRISTAR_SAG_FAULT;
+	}
+	if (mv < TRISTAR_VBUS_DROOP_MV) {
+		dev_dbg(chg->dev, "VBUS droop: %d mV\n", mv);
+		return TRISTAR_SAG_DROOP;
+	}
+	return TRISTAR_SAG_NONE;
+}
+
+/*
+ * Ask the chip how the source holds up while there is a grant worth
+ * watching: a fault falls back, a sag backs off one step and caps the input
+ * for this attachment. A sag must show in two samples in a row before the
+ * limit is lowered, as the SN2400 driver's foldback debounce does: a single
+ * low sample during a load step must not cost the attachment its current.
+ * Returns true when the ramp or guard must not go on this time. Caller
+ * holds lock.
+ */
+static bool tristar_check_sag(struct tristar_charger *chg)
+{
+	unsigned int cur_ma = tristar_code_ma(chg, chg->code);
+	unsigned int sag_ma = cur_ma;
+	unsigned int fallback_ma = tristar_code_ma(chg, chg->chip->fallback_code);
+	enum tristar_sag sag;
+
+	if (!chg->chip->input_sag || chg->input_fault)
+		return false;
+	if (cur_ma <= fallback_ma && tristar_code_ma(chg, chg->target_code) <= 1000)
+		return false;
+
+	sag = chg->chip->input_sag(chg, &sag_ma);
+	if (sag == TRISTAR_SAG_DROOP && !chg->sag_seen) {
+		chg->sag_seen = true;
+		return true;
+	}
+	chg->sag_seen = false;
+	switch (sag) {
+	case TRISTAR_SAG_NONE:
+		return false;
+	case TRISTAR_SAG_UNSURE:
+		return true;
+	case TRISTAR_SAG_FAULT:
+		chg->input_fault = true;
+		chg->phase = TRISTAR_FAULT;
+		tristar_withdraw(chg, chg->chip->fallback_code);
+		dev_warn(chg->dev, "input guard tripped; holding the fallback\n");
+		return true;
+	case TRISTAR_SAG_DROOP:
+		chg->sag_limit_ma = sag_ma > fallback_ma + TRISTAR_RAMP_STEP_MA ?
+				    sag_ma - TRISTAR_RAMP_STEP_MA : fallback_ma;
+		chg->target_code = tristar_target_code(chg);
+		if (chg->code > chg->target_code) {
+			tristar_withdraw(chg, chg->target_code);
+			chg->phase = TRISTAR_CHARGING;
+		} else if (chg->code == chg->target_code) {
+			chg->phase = TRISTAR_CHARGING;
+		}
+		dev_info(chg->dev, "input sags at %u mA; capping input to %u mA\n",
+			 sag_ma, tristar_code_ma(chg, chg->target_code));
+		return true;
+	}
+	return false;
+}
+
 static void tristar_ramp_step(struct tristar_charger *chg, u64 now)
 {
 	struct tristar_pack pack;
@@ -1408,7 +1522,7 @@ again:
 		 */
 		if (chg->nirqs > TRISTAR_IRQ_SOURCE &&
 		    (chg->phase == TRISTAR_EMPTY || chg->phase == TRISTAR_CHARGING) &&
-		    !ramp_delay && !READ_ONCE(chg->line_ns))
+		    !ramp_delay && !chg->sag_seen && !READ_ONCE(chg->line_ns))
 			poll_ms = TRISTAR_IDLE_POLL_MS;
 		mod_delayed_work(chg->wq, &chg->poll_work,
 				 msecs_to_jiffies(poll_ms));
