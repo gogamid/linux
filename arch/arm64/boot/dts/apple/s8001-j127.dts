@@ -18,3 +18,31 @@
 &wifi {
 	brcm,board-type = "apple,simbaa";
 };
+
+&i2c2 {
+	status = "okay";
+};
+
+&mca0 {
+	status = "okay";
+};
+
+&mca2 {
+	status = "okay";
+};
+
+&nco {
+	status = "okay";
+};
+
+&sio {
+	status = "okay";
+};
+
+&sound_headphones {
+	status = "okay";
+};
+
+&sound_speakers {
+	status = "okay";
+};
