@@ -178,7 +178,7 @@
 			status = "disabled";
 		};
 
-		/* ADT /arm-io/mca0: headphone I2S link, SmartIO endpoint 0x28. */
+		/* ADT /arm-io/mca0: headphone I2S link, SmartIO endpoints 0x28 (TX) and 0x29 (RX). */
 		mca0: mca@20a0a0000 {
 			compatible = "apple,s8001-mca-i2s";
 			reg = <0x2 0x0a0a0000 0x0 0x4000>,
@@ -189,8 +189,8 @@
 			power-domains = <&ps_mca0>;
 			clocks = <&nco 0>;
 			clock-names = "bitclk";
-			dmas = <&sio 0x28>;
-			dma-names = "tx";
+			dmas = <&sio 0x28>, <&sio 0x29>;
+			dma-names = "tx", "rx";
 			#clock-cells = <0>;
 			clock-output-names = "mca0-mclk";
 			#sound-dai-cells = <0>;
