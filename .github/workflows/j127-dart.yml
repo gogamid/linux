@@ -19,7 +19,7 @@ jobs:
     steps:
       - run: |
           apt-get update -qq
-          apt-get install -y git ca-certificates curl python3 pigz rsync libarchive-tools
+          apt-get install -y git ca-certificates curl python3 pigz rsync libarchive-tools zstd python3-jsonschema
       - uses: actions/checkout@v6
         with:
           path: linux
@@ -53,6 +53,7 @@ jobs:
         run: |
           out=linux/.orchard-out/apple-16k/output
           release=$(cat "$out/include/config/kernel.release")
+          echo "Kernel release: $release"
           [[ "$release" == *"-dart-${GITHUB_SHA:0:8}"* ]]
           mkdir -p install/lib/modules
           cp "$out/arch/arm64/boot/Image" install/
@@ -61,7 +62,9 @@ jobs:
           modules=$(find cache linux/.orchard-out -path "*/lib/modules/$release" -type d -exec du -sk {} \; | sort -rn | awk 'NR==1 {print $2}')
           test -d "$modules"
           cp -a "$modules" install/lib/modules/
-          find install/lib/modules -name 'powervr.ko*' | grep .
+          pvr=$(find install/lib/modules -name 'powervr.ko*' -print -quit)
+          test -n "$pvr"
+          [[ "$(modinfo -F vermagic "$pvr")" == "$release "* ]]
           tar -C install -czf j127-kernel.tar.gz .
           sha256sum j127-kernel.tar.gz > SHA256SUMS
       - uses: actions/upload-artifact@v6
