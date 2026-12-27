@@ -2875,7 +2875,8 @@ static int adbe_dart_init(struct adbe *adbe)
 
 bypass:
 	/* An unconfirmed boot base must retain its alias mappings and domain. */
-	if ((readl(adbe->regs + ADP_BASE) & ~ADBE_ADDR_TAG) != iova) {
+	if ((readl(adbe->regs + ADP_BASE) & ~ADBE_ADDR_TAG) != iova ||
+	    !adbe_boot_plane1_live(adbe)) {
 		dev_err(dev, "display DART cannot restore boot scanout; leaving mappings alive\n");
 		return -EIO;
 	}
@@ -3791,6 +3792,9 @@ static int adbe_probe(struct platform_device *pdev)
 	want = dart_scanout_req >= 0 ? dart_scanout_req :
 	       of_property_read_bool(scanout, "apple,dart-scanout-default");
 	of_node_put(scanout);
+	/* Keep firmware defaults unchanged while testing split-plane mappings. */
+	if (adbe->full_layer && dart_scanout_req < 0)
+		want = false;
 
 	dart_scanout = false;
 	if (scanout && want) {
